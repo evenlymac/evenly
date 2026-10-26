@@ -55,6 +55,7 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W, rate: f64, channels: 
         samples.clear();
         samples.extend(raw[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
         n.process_interleaved(&mut samples);
+        evenly_dsp::clip_output(&mut samples);
         let mut out = Vec::with_capacity(whole);
         for s in &samples {
             out.extend_from_slice(&s.to_le_bytes());
