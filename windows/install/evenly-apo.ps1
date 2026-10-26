@@ -1,9 +1,10 @@
 # Evenly APO: install / uninstall (run as Administrator). ASCII only: PowerShell 5 reads UTF-8 without BOM as ANSI.
 #   evenly-apo.ps1 -Action install   [-Dll path\evenly_apo.dll] [-Slot EFX|MFX|SFX] [-Endpoints guid,guid] [-NoRestart]
+#   evenly-apo.ps1 -Action update    [-Dll path\evenly_apo.dll] [-NoRestart]   (replace the dll of an installed APO; backup untouched)
 #   evenly-apo.ps1 -Action uninstall [-NoRestart]
 # Install backs up everything it touches into C:\ProgramData\Evenly\backup; uninstall restores from there.
 param(
-  [Parameter(Mandatory)][ValidateSet('install','uninstall','status')][string]$Action,
+  [Parameter(Mandatory)][ValidateSet('install','uninstall','update','status')][string]$Action,
   [string]$Dll,
   [ValidateSet('EFX','MFX','SFX')][string]$Slot = 'EFX',
   [string[]]$Endpoints,
@@ -13,7 +14,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $Dll) { $Dll = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'evenly_apo.dll' }
 $Clsid     = '{5B1A5C4E-3B0E-4F4F-9A3E-EE1E0A9D0001}'
-$InstDir   = Join-Path $env:ProgramFiles 'Evenly'
+$InstDir   = Join-Path $env:ProgramFiles 'Evenly\apo'   # not the tray's own folder: uninstall deletes the dll copy
 $DataDir   = Join-Path $env:ProgramData 'Evenly'
 $BackupDir = Join-Path $DataDir 'backup'
 $StateFile = Join-Path $BackupDir 'state.json'
@@ -118,6 +119,26 @@ if ($Action -eq 'install') {
   }
   "installed: slot=$Slot endpoints=$($Endpoints -join ',')"
   Restart-Audio
+  exit 0
+}
+
+if ($Action -eq 'update') {
+  if (-not (Test-Path $Dll)) { throw "dll not found: $Dll" }
+  if (-not (Test-Path $StateFile)) { throw 'not installed (no state.json): run install' }
+  $target = Join-Path $InstDir 'evenly_apo.dll'
+  # audiodg holds the dll: stop the audio service (this unloads it), swap the file, start again. state.json and registry are not touched.
+  if (-not $NoRestart) {
+    Stop-Service -Name audiosrv -Force
+    Get-Process audiodg -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep 1
+  }
+  New-Item -ItemType Directory -Force $InstDir | Out-Null
+  Copy-Item $Dll $target -Force
+  # regsvr32 is a GUI-subsystem exe: '&' does not wait for it and leaves $LASTEXITCODE unset
+  $rc = (Start-Process regsvr32 -ArgumentList '/s', ('"' + $target + '"') -Wait -PassThru).ExitCode
+  if ($rc -ne 0) { Start-Service -Name audiosrv -ErrorAction SilentlyContinue; throw "regsvr32 failed: $rc" }
+  if (-not $NoRestart) { Start-Service -Name audiosrv; Start-Sleep 2; (Get-Service audiosrv).Status }
+  'updated'
   exit 0
 }
 
