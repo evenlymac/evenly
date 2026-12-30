@@ -10,30 +10,50 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: A download VB-Cable and trust publisher
+      - name: A download VB-Cable, verify hash and publisher
         shell: pwsh
-        continue-on-error: true
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force logs | Out-Null
-          Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip' -OutFile vb.zip -UseBasicParsing
+          $url = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip'
+          $wantSha = '66FD0A4D9F4896FF41632B7E3D53892C085C4561F53E8AE8D0F0BC10EEDD1CDD'
+          Invoke-WebRequest -Uri $url -OutFile vb.zip -UseBasicParsing
+          $gotSha = (Get-FileHash vb.zip -Algorithm SHA256).Hash
+          "sha256: $gotSha" | Tee-Object logs/live-a.txt
+          if ($gotSha -ne $wantSha) { throw "VB-Cable: SHA-256 $gotSha, ожидался $wantSha" }
           Expand-Archive vb.zip vbx -Force
-          $sig = Get-AuthenticodeSignature (Resolve-Path vbx/vbaudio_cable64_win7.sys).Path
-          "sig: $($sig.Status) $($sig.SignerCertificate.Subject)" | Tee-Object logs/live-a.txt
-          [IO.File]::WriteAllBytes("$PWD\vb.cer", $sig.SignerCertificate.Export('Cert'))
+          $checks = @(
+            @{ path = 'vbx/vbaudio_cable64_win7.sys'; subject = 'CN=Vincent Burel'; issuer = 'VeriSign Class 3 Code Signing 2010 CA'; thumb = '00859AAC6A54B8C1B3C139DE67846E64E7B82DB2' },
+            @{ path = 'vbx/VBCABLE_Setup_x64.exe'; subject = 'CN=Vincent Burel'; issuer = 'VeriSign Class 3 Code Signing 2010 CA'; thumb = '' }
+          )
+          foreach ($c in $checks) {
+            $sig = Get-AuthenticodeSignature (Resolve-Path $c.path).Path
+            "sig $($c.path): $($sig.Status) $($sig.SignerCertificate.Subject) $($sig.SignerCertificate.Thumbprint)" | Tee-Object logs/live-a.txt -Append
+            if ($sig.Status -ne 'Valid') { throw "подпись $($c.path) недействительна: $($sig.Status)" }
+            if ($sig.SignerCertificate.Subject -notmatch [regex]::Escape($c.subject)) { throw "неожиданный подписант $($c.path): $($sig.SignerCertificate.Subject)" }
+            if ($sig.SignerCertificate.Issuer -notmatch [regex]::Escape($c.issuer)) { throw "неожиданный издатель $($c.path): $($sig.SignerCertificate.Issuer)" }
+            if ($c.thumb -and $sig.SignerCertificate.Thumbprint -ne $c.thumb) { throw "неожиданный отпечаток сертификата $($c.path): $($sig.SignerCertificate.Thumbprint)" }
+          }
+          $sys = Get-AuthenticodeSignature (Resolve-Path vbx/vbaudio_cable64_win7.sys).Path
+          [IO.File]::WriteAllBytes("$PWD\vb.cer", $sys.SignerCertificate.Export('Cert'))
           Import-Certificate -FilePath vb.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-String | Tee-Object logs/live-a.txt -Append
+          'verified' | Out-File logs/live-a-ok.txt
       - name: B install driver
-        if: always()
+        if: success()
         shell: pwsh
-        continue-on-error: true
         run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path logs/live-a-ok.txt)) { throw "проверка VB-Cable не пройдена, установка запрещена" }
+          $root = (Get-Location).Path
           Set-Location vbx
           $p = Start-Process -FilePath "$PWD\VBCABLE_Setup_x64.exe" -ArgumentList '-i','-h' -PassThru
-          if (-not $p.WaitForExit(150000)) { "setup timeout, killing" | Tee-Object ../logs/live-b.txt -Append; Stop-Process -Id $p.Id -Force } else { "setup exit $($p.ExitCode)" | Tee-Object ../logs/live-b.txt -Append }
-          pnputil /add-driver "$PWD\vbMmeCable64_win7.inf" /install 2>&1 | Tee-Object ../logs/live-b.txt -Append
+          if (-not $p.WaitForExit(150000)) { "setup timeout, killing" | Tee-Object "$root\logs\live-b.txt" -Append; Stop-Process -Id $p.Id -Force; throw "VBCABLE_Setup_x64.exe timeout" } else { "setup exit $($p.ExitCode)" | Tee-Object "$root\logs\live-b.txt" -Append }
+          if ($p.ExitCode -ne 0) { throw "VBCABLE_Setup_x64.exe exited $($p.ExitCode)" }
+          pnputil /add-driver "$PWD\vbMmeCable64_win7.inf" /install 2>&1 | Tee-Object "$root\logs\live-b.txt" -Append
+          if ($LASTEXITCODE -ne 0) { throw "pnputil exited $LASTEXITCODE" }
       - name: C report devices
         if: always()
         shell: pwsh
-        continue-on-error: true
         run: |
           Start-Sleep 5
           Restart-Service audiosrv -Force -ErrorAction SilentlyContinue
@@ -46,21 +66,20 @@ jobs:
       - name: D build apo dll and live-tool
         if: always()
         shell: bash
-        continue-on-error: true
         run: |
+          set -o pipefail
           mkdir -p logs
           (cd windows/apo && cargo build --release 2>&1 | tail -3)
           (cd windows/livetool && cargo build --release 2>&1 | tail -3)
       - name: E baseline (no APO)
         if: always()
         shell: pwsh
-        continue-on-error: true
         run: |
           & windows/livetool/target/release/live-tool.exe 8 baseline.f32 2>&1 | Tee-Object logs/live-baseline.txt
+          if ($LASTEXITCODE -ne 0) { throw "live-tool baseline exited $LASTEXITCODE" }
       - name: F try slots, sample audiodg during the stream
         if: always()
         shell: pwsh
-        continue-on-error: true
         run: |
           New-Item -ItemType Directory -Force C:\ProgramData\Evenly | Out-Null
           $dll = (Resolve-Path windows/apo/target/release/evenly_apo.dll).Path
@@ -69,6 +88,7 @@ jobs:
           function W($m) { $m | Out-File -Encoding utf8 -Append -Width 400 $out }
           W ("os: " + (Get-CimInstance Win32_OperatingSystem | ForEach-Object { "$($_.Caption) $($_.Version) build $($_.BuildNumber)" }))
           W ("secure boot/ci: " + ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue | Out-String)))
+          $everLoaded = $false
           foreach ($combo in @(@('EFX','DEFAULT'),@('EFX','RAW'),@('EFX','RAW,DEFAULT'),@('SFX','RAW'),@('MFX','RAW,DEFAULT'))) {
             $slot = $combo[0]; $modeNames = $combo[1]
             $modeMap = @{ DEFAULT='{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}'; RAW='{9E90EA20-B493-4FD1-A1A8-7E1361A956CF}' }
@@ -89,7 +109,9 @@ jobs:
             W ("audiodg pid: " + (($ad | ForEach-Object Id) -join ','))
             $m = $ad | ForEach-Object { $_.Modules | ForEach-Object { $_.FileName } }
             W ("audiodg modules during stream (non-system32): " + (($m | Where-Object { $_ -notmatch '\\Windows\\(System32|SysWOW64|WinSxS)' }) -join '; '))
-            W ("evenly loaded: " + (@($m | Where-Object { $_ -match 'evenly' }).Count -gt 0))
+            $loaded = @($m | Where-Object { $_ -match 'evenly' }).Count -gt 0
+            if ($loaded) { $everLoaded = $true }
+            W ("evenly loaded: " + $loaded)
             W ("all module count: " + @($m).Count)
             W ("apodll-like modules: " + (($m | Where-Object { $_ -match 'apo|audio|fx|eff' } | ForEach-Object { Split-Path $_ -Leaf }) -join ', '))
             $job | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
@@ -98,10 +120,10 @@ jobs:
             W (powershell -NoProfile -ExecutionPolicy Bypass -File $ps1 -Action uninstall 2>&1 | Out-String)
             Start-Sleep 3
           }
+          if (-not $everLoaded) { throw "evenly_apo.dll не загрузилась в audiodg ни в одном слоте" }
       - name: G collect events
         if: always()
         shell: pwsh
-        continue-on-error: true
         run: |
           foreach ($log in 'Microsoft-Windows-CodeIntegrity/Operational','Microsoft-Windows-Audio/Operational','Microsoft-Windows-Audio/PlaybackManager','Application','System') {
             "=== $log" | Out-File -Encoding utf8 -Append logs/live-events.txt

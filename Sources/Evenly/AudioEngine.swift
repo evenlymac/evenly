@@ -8,16 +8,18 @@ import AppKit
 /// Захват всего системного звука через Core Audio tap (оригинал глушится),
 /// обработка нормализатором и вывод на текущее устройство по умолчанию.
 final class AudioEngine {
-    enum EngineError: Error { case os(String, OSStatus), noDevice }
+    enum EngineError: Error { case os(String, OSStatus), noDevice, badTapFormat }
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
     private var normalizer: Normalizer?
     /// Выключатель из меню: обработка отключается без остановки захвата (звук не прерывается), нормализатор плавно уходит в обход.
-    var processingEnabled = true { didSet { normalizer?.enabled = processingEnabled } }
-    private var scratchIn: [[Float]] = []
-    private var scratchOut: [[Float]] = []
+    var processingEnabled = true { didSet { enabledState.withLock { $0 = processingEnabled } } }
+    private let enabledState = OSAllocatedUnfairLock(initialState: true)
+    private var scratchIn: UnsafeMutablePointer<Float>?
+    private var scratchOut: UnsafeMutablePointer<Float>?
+    private var scratchCapacity = 0
 
     var isRunning: Bool { procID != nil }
 
@@ -26,6 +28,7 @@ final class AudioEngine {
     var onError: ((String?) -> Void)?
     private var listenersInstalled = false
     private var watchedDevice = AudioObjectID(kAudioObjectUnknown)
+    private var wakeObserver: NSObjectProtocol?
     private var restartWork: DispatchWorkItem?
     private lazy var deviceListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.scheduleRestart("смена устройства или частоты") }
     private let slog = Logger(subsystem: "app.evenly", category: "engine")
@@ -41,7 +44,14 @@ final class AudioEngine {
         wanted = false
         restartWork?.cancel()
         stop()
+        removeListeners()
         onError?(nil)
+    }
+
+    deinit {
+        restartWork?.cancel()
+        removeListeners()
+        stop()
     }
 
     private func installListeners() {
@@ -51,8 +61,28 @@ final class AudioEngine {
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main, deviceListener)
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleRestart("пробуждение")
+        }
+    }
+
+    private func removeListeners() {
+        guard listenersInstalled else { return }
+        listenersInstalled = false
+        var sysAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &sysAddr, .main, deviceListener)
+        if watchedDevice != kAudioObjectUnknown {
+            var rateAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                                      mScope: kAudioObjectPropertyScopeGlobal,
+                                                      mElement: kAudioObjectPropertyElementMain)
+            AudioObjectRemovePropertyListenerBlock(watchedDevice, &rateAddr, .main, deviceListener)
+            watchedDevice = AudioObjectID(kAudioObjectUnknown)
+        }
+        if let o = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(o)
+            wakeObserver = nil
         }
     }
 
@@ -93,9 +123,10 @@ final class AudioEngine {
         }
     }
 
-    // Диагностика: пики за период (пишутся из потока аудио, читаются таймером; гонка безвредна).
-    private var peakIn: Float = 0
-    private var peakOut: Float = 0
+    // Диагностика: пики и gain за период. Обновляются из RT-потока через неблокирующую блокировку,
+    // чтобы не было гонки с таймером на другой очереди.
+    private struct Levels { var peakIn: Float = 0; var peakOut: Float = 0; var gain: Float = 0 }
+    private let levels = OSAllocatedUnfairLock(initialState: Levels())
     private var diagTimer: DispatchSourceTimer?
     private let log = Logger(subsystem: "app.evenly", category: "levels")
 
@@ -108,9 +139,12 @@ final class AudioEngine {
         t.schedule(deadline: .now() + 1, repeating: 1)
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            let gain = self.normalizer?.gain ?? 0
-            self.log.notice("in=\(self.peakIn, format: .fixed(precision: 4)) out=\(self.peakOut, format: .fixed(precision: 4)) gain=\(gain, format: .fixed(precision: 2))")
-            self.peakIn = 0; self.peakOut = 0
+            let snapshot = self.levels.withLock { s -> Levels in
+                let r = s
+                s.peakIn = 0; s.peakOut = 0
+                return r
+            }
+            self.log.notice("in=\(snapshot.peakIn, format: .fixed(precision: 4)) out=\(snapshot.peakOut, format: .fixed(precision: 4)) gain=\(snapshot.gain, format: .fixed(precision: 2))")
             let issue = Self.audioCaptureAccess() == .denied
             if issue != self.accessIssue {
                 self.accessIssue = issue
@@ -160,6 +194,10 @@ final class AudioEngine {
         let norm = Normalizer(channelCount: channels, sampleRate: fmt.mSampleRate)
         norm.enabled = processingEnabled
         normalizer = norm
+        let capacity = max(8192 * channels, 8192)
+        scratchIn = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        scratchOut = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        scratchCapacity = capacity
 
         var proc: AudioDeviceIOProcID?
         let status = AudioDeviceCreateIOProcIDWithBlock(&proc, agg, nil) { [weak self] _, inData, _, outData, _ in
@@ -184,41 +222,54 @@ final class AudioEngine {
         if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
         tapID = AudioObjectID(kAudioObjectUnknown)
         normalizer = nil
+        scratchIn?.deallocate(); scratchIn = nil
+        scratchOut?.deallocate(); scratchOut = nil
+        scratchCapacity = 0
     }
 
     // MARK: - Реальное время
 
     private func render(_ inData: UnsafePointer<AudioBufferList>, _ outData: UnsafeMutablePointer<AudioBufferList>) {
-        guard let norm = normalizer else { return }
+        guard let norm = normalizer, let scratchIn = scratchIn, let scratchOut = scratchOut else { return }
         let inList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
         let outList = UnsafeMutableAudioBufferListPointer(outData)
         guard let inBuf = inList.first, let outBuf = outList.first,
               let ip = inBuf.mData?.assumingMemoryBound(to: Float.self),
               let op = outBuf.mData?.assumingMemoryBound(to: Float.self) else { return }
 
-        let inCh = Int(inBuf.mNumberChannels)
-        let outCh = Int(outBuf.mNumberChannels)
-        let frames = Int(inBuf.mDataByteSize) / (MemoryLayout<Float>.size * max(inCh, 1))
-        let outFrames = Int(outBuf.mDataByteSize) / (MemoryLayout<Float>.size * max(outCh, 1))
-        let n = min(frames, outFrames)
-        // Гипотеза эталона: одно состояние на все каналы, цикл по interleaved-сэмплам.
-        if scratchIn.count != 1 || scratchIn[0].count < n * norm.channelCount {
-            scratchIn = [[Float](repeating: 0, count: max(n * norm.channelCount, 8192))]
-            scratchOut = scratchIn
-        }
+        let inCh = Int(inBuf.mNumberChannels), outCh = Int(outBuf.mNumberChannels)
+        guard inCh > 0, outCh > 0 else { return }
+        let frames = Int(inBuf.mDataByteSize) / (MemoryLayout<Float>.size * inCh)
+        let outFrames = Int(outBuf.mDataByteSize) / (MemoryLayout<Float>.size * outCh)
         let nc = norm.channelCount
-        for i in 0..<n { for c in 0..<nc { scratchIn[0][i * nc + c] = ip[i * inCh + min(c, inCh - 1)] } }
-        scratchIn[0].withUnsafeBufferPointer { ib in
-            scratchOut[0].withUnsafeMutableBufferPointer { ob in
-                norm.process(channel: 0, input: ib.baseAddress!, output: ob.baseAddress!, count: n * nc)
+        let n = min(min(frames, outFrames), scratchCapacity / max(nc, inCh))
+        guard n > 0 else { return }
+        // Гипотеза эталона: одно состояние на все каналы, цикл по interleaved-сэмплам.
+        for i in 0..<n {
+            for c in 0..<nc {
+                scratchIn[i * nc + c] = ip[i * inCh + min(c, inCh - 1)]
             }
         }
+        let enabled = enabledState.withLockIfAvailable { $0 } ?? true
+        norm.process(channel: 0, input: scratchIn, output: scratchOut, count: n * nc, enabled: enabled)
         var pi: Float = 0, po: Float = 0
-        for i in 0..<n { pi = max(pi, abs(ip[i * inCh])) }
-        for i in 0..<n { po = max(po, abs(scratchOut[0][i * nc])) }
-        peakIn = max(peakIn, pi); peakOut = max(peakOut, po)
         for i in 0..<n {
-            for c in 0..<outCh { op[i * outCh + c] = min(max(scratchOut[0][i * nc + min(c, nc - 1)], -1), 1) }
+            pi = max(pi, abs(ip[i * inCh]))
+            po = max(po, abs(scratchOut[i * nc]))
+        }
+        let gain = norm.gain
+        _ = levels.withLockIfAvailable { s in
+            s.peakIn = max(s.peakIn, pi)
+            s.peakOut = max(s.peakOut, po)
+            s.gain = gain
+        }
+        for i in 0..<n {
+            for c in 0..<outCh { op[i * outCh + c] = min(max(scratchOut[i * nc + min(c, nc - 1)], -1), 1) }
+        }
+        if n < outFrames {
+            for i in n..<outFrames {
+                for c in 0..<outCh { op[i * outCh + c] = 0 }
+            }
         }
     }
 
@@ -285,6 +336,14 @@ final class AudioEngine {
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         let s = AudioObjectGetPropertyData(tap, &addr, 0, nil, &size, &fmt)
         if s != noErr { throw EngineError.os("TapFormat", s) }
+        guard fmt.mFormatID == kAudioFormatLinearPCM,
+              fmt.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0,
+              fmt.mBitsPerChannel == 32,
+              fmt.mChannelsPerFrame > 0,
+              fmt.mSampleRate > 0 else {
+            throw EngineError.badTapFormat
+        }
         return fmt
     }
 }

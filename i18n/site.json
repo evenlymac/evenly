@@ -173,8 +173,8 @@
   },
   {
    "id": "how2_p",
-   "en": "The first time you run Evenly it offers to launch at login, and there is nothing left to set up.",
-   "ru": "При первом запуске Evenly предложит включить автозапуск, дальше настраивать нечего."
+   "en": "Each time you start Evenly without launch at login, it offers to enable it; there is nothing else to set up.",
+   "ru": "Каждый раз при запуске без автозапуска Evenly предложит его включить; больше настраивать нечего."
   },
   {
    "id": "how3_h",
@@ -203,8 +203,8 @@
   },
   {
    "id": "faq1_a",
-   "en": "That is how macOS shows that an app is receiving your Mac's audio. For Evenly this is part of the job: it listens to what is playing on your computer, levels the volume on the fly and immediately passes the sound back to your speakers or headphones. The audio is not recorded to a file, not stored and not sent over the internet: the app has no network code. While Evenly is running the dot stays. Quit Evenly from its menu and it disappears.",
-   "ru": "Так macOS показывает, что приложение получает звук вашего Mac. Для Evenly это часть работы: он слушает то, что играет на компьютере, выравнивает громкость на лету и сразу отдаёт звук обратно в колонки или наушники. Звук не записывается в файл, не сохраняется и не отправляется в интернет: в приложении нет сетевого кода. Пока Evenly запущен, точка будет на месте. Закройте Evenly через меню, и она исчезнет."
+   "en": "That is how macOS shows that an app is receiving your Mac's audio. For Evenly this is part of the job: it listens to what is playing on your computer, levels the volume on the fly and immediately passes the sound back to your speakers or headphones. Normally the audio is not recorded to a file, not stored and not sent over the internet: the app has no network code. (The hidden diagnostic mode “Evenly --probe out.wav seconds” does write a WAV for measurements.) While Evenly is running the dot stays. Quit Evenly from its menu and it disappears.",
+   "ru": "Так macOS показывает, что приложение получает звук вашего Mac. Для Evenly это часть работы: он слушает то, что играет на компьютере, выравнивает громкость на лету и сразу отдаёт звук обратно в колонки или наушники. В обычном режиме звук не записывается в файл, не сохраняется и не отправляется в интернет: в приложении нет сетевого кода. (Скрытый диагностический режим «Evenly --probe out.wav секунды» пишет WAV для замеров.) Пока Evenly запущен, точка будет на месте. Закройте Evenly через меню, и она исчезнет."
   },
   {
    "id": "foot1",

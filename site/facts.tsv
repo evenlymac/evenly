@@ -7,4 +7,4 @@ must	Sources/Evenly/*.swift	Toggle\("Level Volume"	Выравнивать гро
 must	Sources/Evenly/*.swift	SMAppService	автозапуск	launch at login
 must	windows/tray/src/main.rs	ask_login_body	автозапуск	launch at login
 never	Sources/Evenly/*.swift	URLSession|NWConnection|NWListener|CFSocket|Network\.framework|import Network	нет сетевого кода	no network code
-never	Sources/Evenly/*.swift	AVAudioFile|AVAssetWriter|FileHandle\(forWritingAtPath	не записывается в файл	not recorded to a file
+never	Sources/Evenly/*.swift	AVAudioFile|AVAssetWriter|FileHandle\(forWritingAtPath	в обычном режиме звук не записывается в файл	Normally the audio is not recorded to a file
