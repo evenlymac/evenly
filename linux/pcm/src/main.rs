@@ -49,10 +49,24 @@ pub fn run_with<R: Read, W: Write>(mut input: R, mut output: W, rate: f64, chann
     let frame_bytes = 4 * channels;
     let mut raw = vec![0u8; frame_bytes * 1024];
     let mut have = 0usize;
+    let mut skip = evenly_dsp::ChannelCompressor::LOOKAHEAD;
     let mut samples: Vec<f32> = Vec::new();
     loop {
         let got = match input.read(&mut raw[have..]) {
-            Ok(0) => break,
+            Ok(0) => {
+                // EOF: сбрасываем 512-сэмпловое опережение, иначе хвост входа остаётся в кольце и теряется
+                let mut tail = vec![0.0f32; evenly_dsp::ChannelCompressor::LOOKAHEAD];
+                let got_tail = n.flush(&mut tail);
+                tail.truncate(got_tail);
+                evenly_dsp::clip_output(&mut tail);
+                let mut out = Vec::with_capacity(tail.len() * 4);
+                for s in &tail {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+                output.write_all(&out)?;
+                output.flush()?;
+                break;
+            }
             Ok(g) => g,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -69,6 +83,11 @@ pub fn run_with<R: Read, W: Write>(mut input: R, mut output: W, rate: f64, chann
         samples.extend(raw[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
         n.process_interleaved(&mut samples);
         evenly_dsp::clip_output(&mut samples);
+        if skip > 0 {
+            let drop = skip.min(samples.len());
+            samples.drain(..drop);
+            skip -= drop;
+        }
         let mut out = Vec::with_capacity(whole);
         for s in &samples {
             out.extend_from_slice(&s.to_le_bytes());
@@ -162,6 +181,16 @@ mod tests {
         let mut y = Vec::new();
         run(Slow(&x), &mut y, 48000.0, 2, false).unwrap();
         assert_eq!(x.len(), y.len());
+    }
+
+    #[test]
+    fn eof_flushes_lookahead_tail() {
+        let x = tone(0.2, 5000, 2);
+        let mut y = Vec::new();
+        run(&x[..], &mut y, 48000.0, 2, true).unwrap();
+        assert_eq!(x.len(), y.len());
+        let look = evenly_dsp::ChannelCompressor::LOOKAHEAD * 4;
+        assert_eq!(&y[y.len() - look..], &x[x.len() - look..], "при EOF хвост должен совпасть с последними 512 сэмплами входа");
     }
 
     #[test]

@@ -17,7 +17,7 @@ for p in "macOS:dmg" "Windows:windows-setup.exe" "Linux:linux-x86_64.tar.gz"; do
   tag=$(echo "$link" | sed -E 's#.*/v([0-9.]+)/.*#\1#'); file=$(echo "$link" | sed -E 's#.*/Evenly-([0-9.]+)[-.].*#\1#')
   [ "$tag" = "$file" ] || bad "$os: тег v$tag и файл $file в ссылке разные"
   if [ "$offline" != "--offline" ]; then
-    code=$(curl -sIL -o /dev/null -w '%{http_code}' "https://github.com/evenlymac/evenly/$link")
+    code=$(curl -sIL --max-time 20 --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' "https://github.com/evenlymac/evenly/$link" || true)
     [ "$code" = 200 ] || bad "$os: ссылка не открывается (HTTP $code): $link"
   fi
 done

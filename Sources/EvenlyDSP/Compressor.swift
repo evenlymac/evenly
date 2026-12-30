@@ -41,7 +41,8 @@ public struct ChannelCompressor {
 
     public init(sampleRate: Double) {
         delay = [Float](repeating: 0, count: Self.lookahead)
-        scale = Float(44100 / sampleRate)
+        let rate = sampleRate.isFinite && (8000...384000).contains(sampleRate) ? sampleRate : 44100
+        scale = Float(44100 / rate)
     }
 
     public var currentGain: Float { gain }
@@ -89,23 +90,29 @@ public struct ChannelCompressor {
     }
 }
 
-/// Многоканальная обёртка: независимое состояние на каждый канал.
+/// Обёртка как `Normalizer` в Rust-ядре: ОДНО состояние DSP на весь interleaved-поток,
+/// а не отдельное на каждый канал; `channel` оставлен для совместимости вызовов.
 public final class Normalizer {
     public var mode: CompressorMode = .universal
     public var enabled: Bool = true
-    private var channels: [ChannelCompressor]
+    private var comp: ChannelCompressor
 
     public init(channelCount: Int, sampleRate: Double) {
-        self.channelCount = channelCount
-        channels = (0..<1).map { _ in ChannelCompressor(sampleRate: sampleRate) }
+        self.channelCount = max(channelCount, 1)
+        comp = ChannelCompressor(sampleRate: sampleRate)
     }
 
     public let channelCount: Int
-    public var gain: Float { channels.first?.currentGain ?? 1 }
+    public var gain: Float { comp.currentGain }
 
-    /// Один канал блоком (планарно).
-    public func process(channel: Int, input: UnsafePointer<Float>, output: UnsafeMutablePointer<Float>, count: Int) {
-        channels[channel].process(input: input, output: output, count: count,
-                                  mode: mode, targetPush: enabled ? mode.push : 0)
+    /// Один interleaved-поток на все каналы; `channel` не индексирует отдельное состояние.
+    public func process(channel _: Int, input: UnsafePointer<Float>, output: UnsafeMutablePointer<Float>, count: Int) {
+        process(channel: 0, input: input, output: output, count: count, enabled: enabled)
+    }
+
+    /// То же с явным флагом включения (для чтения из RT-колбэка без гонки за `enabled`).
+    public func process(channel _: Int, input: UnsafePointer<Float>, output: UnsafeMutablePointer<Float>, count: Int, enabled: Bool) {
+        comp.process(input: input, output: output, count: count,
+                     mode: mode, targetPush: enabled ? mode.push : 0)
     }
 }

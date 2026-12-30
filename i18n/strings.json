@@ -214,6 +214,12 @@
    "en": "Evenly",
    "ru": "Evenly",
    "plist": "CFBundleName"
+  },
+  {
+   "id": "linux_load_module_failed",
+   "en": "could not create the virtual output (pactl load-module)",
+   "ru": "не удалось создать виртуальный выход (pactl load-module)",
+   "linux": "load_module_failed"
   }
  ]
 }

@@ -7,8 +7,11 @@
 set -u
 BIN="${EVENLY_PCM:-$(dirname "$0")/evenly-pcm}"
 RATE=48000; CH=2
-PIDF="${XDG_RUNTIME_DIR:-/tmp}/evenly-linux.pid"
-OFFF="${XDG_RUNTIME_DIR:-/tmp}/evenly-linux.off"   # есть файл: обработка выключена
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp/evenly-$(id -u)}"
+mkdir -p -m 700 "$RUNDIR"
+[ -O "$RUNDIR" ] || { echo "evenly-linux.sh: $RUNDIR is not owned by this user" >&2; exit 1; }
+PIDF="$RUNDIR/evenly-linux.pid"
+OFFF="$RUNDIR/evenly-linux.off"   # есть файл: обработка выключена
 # Сообщения на двух языках (как в приложениях для macOS и Windows): язык по LC_ALL / LC_MESSAGES / LANG, иначе английский.
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) RU=1 ;; *) RU=0 ;; esac
 # >>> i18n: GENERATED from i18n/strings.json by scripts/i18n-gen.py: do not edit by hand
@@ -24,6 +27,7 @@ M() {   # M имя [подстановка {0}]: сообщение на язы�
     on_done) if [ "$RU" = 1 ]; then s="Evenly: обработка включена"; else s="Evenly: processing is on"; fi ;;
     status_off) if [ "$RU" = 1 ]; then s="выключена"; else s="off"; fi ;;
     status_on) if [ "$RU" = 1 ]; then s="включена"; else s="on"; fi ;;
+    load_module_failed) if [ "$RU" = 1 ]; then s="не удалось создать виртуальный выход (pactl load-module)"; else s="could not create the virtual output (pactl load-module)"; fi ;;
   esac
   printf '%s\n' "${s//\{0\}/${2:-}}"
 }
@@ -35,16 +39,29 @@ case "${1:-}" in
     # выход по умолчанию уже «Evenly» (пользователь выбрал его, а конвейер упал): вывод в него же дал бы петлю с подъёмом громкости
     [ "$real" != evenly ] || { M sink_is_evenly >&2; exit 1; }
     [ -f "$PIDF" ] && kill -0 "$(cut -d' ' -f1 "$PIDF")" 2>/dev/null && { M already_running >&2; exit 0; }
-    pactl list short sinks | grep -q $'\tevenly\t' || pactl load-module module-null-sink sink_name=evenly sink_properties=device.description=Evenly rate=$RATE channels=$CH format=float32le >/dev/null
+    if ! pactl list short sinks | grep -q $'\tevenly\t'; then
+      pactl load-module module-null-sink sink_name=evenly sink_properties=device.description=Evenly rate=$RATE channels=$CH format=float32le >/dev/null \
+        || { M load_module_failed >&2; exit 1; }
+    fi
+    set -m
     ( parec -d evenly.monitor --format=float32le --rate=$RATE --channels=$CH --latency-msec=20 \
         | "$BIN" --rate $RATE --channels $CH --off-file "$OFFF" \
         | pacat -d "$real" --format=float32le --rate=$RATE --channels=$CH --latency-msec=40 ) &
+    set +m
     echo "$! $real" > "$PIDF"
     M started "$real"
     ;;
   stop)
-    [ -f "$PIDF" ] && kill "$(cut -d' ' -f1 "$PIDF")" 2>/dev/null; rm -f "$PIDF"
-    pkill -f "parec -d evenly.monitor" 2>/dev/null
+    if [ -f "$PIDF" ]; then
+      pid=$(cut -d' ' -f1 "$PIDF")
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+        i=0
+        while kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+        kill -0 "$pid" 2>/dev/null && { kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null; }
+      fi
+      rm -f "$PIDF"
+    fi
     for m in $(pactl list short modules | awk '/module-null-sink/ && /sink_name=evenly/ {print $1}'); do pactl unload-module "$m"; done
     M stopped
     ;;

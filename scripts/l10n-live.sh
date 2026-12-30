@@ -17,6 +17,9 @@ menu() {  # $1 = en|ru
 ru=$(menu ru); en=$(menu en)
 pkill -x Evenly; sleep 1; open ~/projects/evenly-sync/build/Evenly.app
 echo "ru: $ru"; echo "en: $en"
+[ -n "$ru" ] && [ -n "$en" ] || { echo "ПУСТОЙ ВЫВОД МЕНЮ: нет Accessibility или приложение не запустилось"; exit 1; }
+[[ $ru == *"Выравнивать громкость"* ]] || { echo "В ru нет пункта «Выравнивать громкость»"; exit 1; }
+[[ $en == *"Level Volume"* ]] || { echo "В en нет пункта «Level Volume»"; exit 1; }
 bad=0
 for item in ${(s:, :)ru}; do [[ $item == "missing value" ]] && continue; [[ $item =~ '[А-Яа-я]' ]] || { echo "НЕ ПЕРЕВЕДЕНО (ru): $item"; bad=1; }; done
 for item in ${(s:, :)en}; do [[ $item == "missing value" ]] && continue; [[ $item =~ '[А-Яа-я]' ]] && { echo "РУССКИЙ В en: $item"; bad=1; }; done

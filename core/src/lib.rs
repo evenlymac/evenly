@@ -30,6 +30,7 @@ const KNEE_MAX: f32 = 200.0;
 pub struct ChannelCompressor {
     delay: Vec<f32>,
     write_index: usize,
+    filled: usize,
     gain: f32,
     release_knee: f32,
     push: f32,
@@ -40,9 +41,11 @@ impl ChannelCompressor {
     pub const LOOKAHEAD: usize = 512;
 
     pub fn new(sample_rate: f64) -> Self {
+        let sample_rate = if sample_rate.is_finite() && (8000.0..=384000.0).contains(&sample_rate) { sample_rate } else { 44100.0 };
         ChannelCompressor {
             delay: vec![0.0; Self::LOOKAHEAD],
             write_index: 0,
+            filled: 0,
             gain: 1.0,
             release_knee: 1.0,
             push: 0.0,
@@ -74,6 +77,25 @@ impl ChannelCompressor {
         }
     }
 
+    /// Сброс опережения: возвращает последние `min(len, filled)` сэмплов и обнуляет кольцо.
+    /// Нужен при EOF конечного потока (`evenly-pcm`), иначе хвост входа остаётся в буфере и теряется.
+    pub fn flush(&mut self, out: &mut [f32], mode: Mode, target_push: f32) -> usize {
+        let n = out.len().min(self.filled);
+        let k = 0.01;
+        let p = self.params(mode, target_push);
+        let mut tmp = [0.0f32; Self::LOOKAHEAD];
+        for v in tmp.iter_mut() {
+            *v = self.step(0.0, k, &p);
+        }
+        out[..n].copy_from_slice(&tmp[Self::LOOKAHEAD - n..]);
+        for v in self.delay.iter_mut() {
+            *v = 0.0;
+        }
+        self.write_index = 0;
+        self.filled = 0;
+        n
+    }
+
     fn block_k(block: &[f32]) -> f32 {
         let mut energy: f32 = 0.0;
         for &x in block {
@@ -93,6 +115,9 @@ impl ChannelCompressor {
     fn step(&mut self, a: f32, k: f32, p: &Params) -> f32 {
         let s = self.scale;
         let d = self.delay[self.write_index];
+        if self.filled < Self::LOOKAHEAD {
+            self.filled += 1;
+        }
         self.delay[self.write_index] = a;
         self.write_index += 1;
         if self.write_index == Self::LOOKAHEAD {
@@ -163,7 +188,7 @@ impl Normalizer {
         Normalizer {
             mode: Mode::UNIVERSAL,
             enabled: true,
-            channel_count,
+            channel_count: channel_count.max(1),
             comp: ChannelCompressor::new(sample_rate),
         }
     }
@@ -180,6 +205,12 @@ impl Normalizer {
     pub fn process_interleaved(&mut self, buf: &mut [f32]) {
         let target = if self.enabled { self.mode.push } else { 0.0 };
         self.comp.process_in_place(buf, self.mode, target);
+    }
+
+    /// Сброс 512-сэмплового опережения в `out` (не больше `LOOKAHEAD`) при EOF потока.
+    pub fn flush(&mut self, out: &mut [f32]) -> usize {
+        let target = if self.enabled { self.mode.push } else { 0.0 };
+        self.comp.flush(out, self.mode, target)
     }
 }
 
@@ -262,6 +293,19 @@ mod tests {
         c48.process(&x48, &mut out, Mode::MUSIC, 1.0);
         let g = c44.current_gain();
         assert!((c48.current_gain() - g).abs() < g * 0.1);
+    }
+
+    #[test]
+    fn flush_drains_lookahead() {
+        let mut n = Normalizer::new(2, 48000.0);
+        n.enabled = false;
+        let mut x: Vec<f32> = (0..1000).map(|i| i as f32 / 1000.0).collect();
+        let original = x.clone();
+        n.process_interleaved(&mut x);
+        let mut tail = vec![0.0f32; ChannelCompressor::LOOKAHEAD];
+        let got = n.flush(&mut tail);
+        assert_eq!(got, ChannelCompressor::LOOKAHEAD);
+        assert_eq!(&tail[..], &original[original.len() - ChannelCompressor::LOOKAHEAD..]);
     }
 
     #[test]

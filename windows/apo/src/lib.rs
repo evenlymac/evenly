@@ -1,19 +1,20 @@
-//! Evenly APO, этап 2: пустышка. Пропускает звук без изменений и пишет журнал
-//! `C:\ProgramData\Evenly\apo.log` (формат, число вызовов, пик), чтобы убедиться,
-//! что `audiodg.exe` загрузил DLL без подписи и звук идёт через неё.
+//! Evenly APO: системно-зависимый звуковой эффект. Обрабатывает звук нормализатором
+//! и пишет журнал `C:\ProgramData\Evenly\apo.log` (формат, число вызовов, пик).
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use std::ffi::c_void;
 use std::io::Write;
+use std::cell::UnsafeCell;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use evenly_dsp::Normalizer;
 
 use windows::core::{implement, Error, Ref, Result, BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HINSTANCE,
-    S_FALSE, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER,
+    HMODULE, HINSTANCE, S_FALSE, S_OK,
 };
 use windows::Win32::Media::Audio::Apo::*;
 use windows::Win32::System::Com::{CoTaskMemAlloc, IClassFactory, IClassFactory_Impl};
@@ -30,6 +31,59 @@ const LOG_MAX: u64 = 1 << 20;
 
 static MODULE: AtomicU64 = AtomicU64::new(0);
 static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy)]
+struct LogEvent {
+    calls: u64,
+    frames: u32,
+    silent: bool,
+    in_peak: f32,
+    out_peak: f32,
+}
+
+const RT_LOG_CAP: usize = 64;
+
+struct RtLog {
+    buf: UnsafeCell<[LogEvent; RT_LOG_CAP]>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+unsafe impl Sync for RtLog {}
+
+impl RtLog {
+    fn new() -> Self {
+        RtLog {
+            buf: UnsafeCell::new(
+                [LogEvent { calls: 0, frames: 0, silent: false, in_peak: 0.0, out_peak: 0.0 }; RT_LOG_CAP],
+            ),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Из RT: без блокировки и без аллокаций; при переполнении событие отбрасывается.
+    fn push(&self, ev: LogEvent) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= RT_LOG_CAP { return; }
+        unsafe { (*self.buf.get())[tail % RT_LOG_CAP] = ev; }
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    fn drain(&self) -> Vec<LogEvent> {
+        let mut out = Vec::new();
+        loop {
+            let head = self.head.load(Ordering::Relaxed);
+            let tail = self.tail.load(Ordering::Acquire);
+            if head == tail { break; }
+            let ev = unsafe { (*self.buf.get())[head % RT_LOG_CAP] };
+            self.head.store(head.wrapping_add(1), Ordering::Release);
+            out.push(ev);
+        }
+        out
+    }
+}
 
 fn log(msg: &str) {
     let _g = LOG_LOCK.lock();
@@ -48,6 +102,29 @@ fn log(msg: &str) {
 fn ctl_off_exists() -> bool {
     use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
     unsafe { GetFileAttributesW(windows::core::w!(r"C:\ProgramData\Evenly\ctl\off")) != INVALID_FILE_ATTRIBUTES }
+}
+
+fn flush_log(events: Vec<LogEvent>) {
+    if events.is_empty() { return; }
+    let _g = LOG_LOCK.lock();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(LOG_PATH) {
+        if f.metadata().map(|m| m.len() > LOG_MAX).unwrap_or(false) {
+            let _ = f.set_len(0);
+        }
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        for e in events {
+            let _ = writeln!(
+                f,
+                "{t} pid={} APOProcess #{} frames={} silent={} in_peak={:.4} out_peak={:.4}",
+                std::process::id(),
+                e.calls,
+                e.frames,
+                e.silent,
+                e.in_peak,
+                e.out_peak
+            );
+        }
+    }
 }
 
 fn apo_flags() -> APO_FLAG {
@@ -73,8 +150,10 @@ struct EvenlyApo {
     calls: AtomicU64,
     peak_bits: AtomicU32,
     in_peak_bits: AtomicU32,
-    /// Обработка включена (нет файла-выключателя); перечитывается в APOProcess раз в 25 блоков.
-    enabled: AtomicBool,
+    /// Обработка включена (нет файла-выключателя); обновляется фоновым потоком, читается в RT атомарно.
+    enabled: Arc<AtomicBool>,
+    watcher_started: AtomicBool,
+    rt_log: Arc<RtLog>,
     /// Нормализатор создаётся в LockForProcess и живёт до UnlockForProcess; try_lock в потоке реального времени.
     norm: Mutex<Option<Normalizer>>,
 }
@@ -87,10 +166,29 @@ impl EvenlyApo {
             calls: AtomicU64::new(0),
             peak_bits: AtomicU32::new(0),
             in_peak_bits: AtomicU32::new(0),
-            enabled: AtomicBool::new(true),
+            enabled: Arc::new(AtomicBool::new(true)),
+            watcher_started: AtomicBool::new(false),
+            rt_log: Arc::new(RtLog::new()),
             norm: Mutex::new(None),
         }
     }
+
+}
+
+/// Фоновый поток обновляет `enabled` по файлу-выключателю и сливает журнал: в RT нет ни файлового I/O,
+/// ни блокирующих мьютексов. Запускается из Initialize/LockForProcess, то есть вне RT и вне loader lock.
+fn ensure_watcher(started: &AtomicBool, enabled: &Arc<AtomicBool>, rt_log: &Arc<RtLog>) {
+    if started.swap(true, Ordering::AcqRel) { return; }
+    let enabled = Arc::clone(enabled);
+    let rt_log = Arc::clone(rt_log);
+    std::thread::spawn(move || loop {
+        let on = !ctl_off_exists();
+        if enabled.swap(on, Ordering::Relaxed) != on {
+            log(if on { "processing ON (ctl\\off removed)" } else { "processing OFF (ctl\\off present)" });
+        }
+        flush_log(rt_log.drain());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
 }
 
 impl IAudioProcessingObject_Impl for EvenlyApo_Impl {
@@ -138,23 +236,51 @@ impl IAudioProcessingObject_Impl for EvenlyApo_Impl {
     }
 
     fn Initialize(&self, _cbdatasize: u32, _pbydata: *const u8) -> Result<()> {
-        log("Initialize");
+        log(&format!("Initialize dll={}", module_path()));
+        ensure_watcher(&self.watcher_started, &self.enabled, &self.rt_log);
         Ok(())
     }
 
     fn IsInputFormatSupported(&self, _opposite: Ref<'_, IAudioMediaType>, requested: Ref<'_, IAudioMediaType>) -> Result<IAudioMediaType> {
         log("IsInputFormatSupported");
-        check_format(requested)
+        let fmt = check_format(requested)?;
+        note_format(fmt, &self.channels, &self.rate);
+        Ok(fmt)
     }
 
     fn IsOutputFormatSupported(&self, _opposite: Ref<'_, IAudioMediaType>, requested: Ref<'_, IAudioMediaType>) -> Result<IAudioMediaType> {
         log("IsOutputFormatSupported");
-        check_format(requested)
+        let fmt = check_format(requested)?;
+        note_format(fmt, &self.channels, &self.rate);
+        Ok(fmt)
     }
 
     fn GetInputChannelCount(&self) -> Result<u32> {
         log("GetInputChannelCount");
         Ok(self.channels.load(Ordering::Relaxed).max(1))
+    }
+}
+
+fn note_format(fmt: IAudioMediaType, channels: &AtomicU32, rate: &AtomicU32) {
+    let mut f = UNCOMPRESSEDAUDIOFORMAT::default();
+    if unsafe { fmt.GetUncompressedAudioFormat(&mut f) }.is_ok() {
+        if f.dwSamplesPerFrame > 0 {
+            channels.store(f.dwSamplesPerFrame, Ordering::Relaxed);
+        }
+        if f.fFramesPerSecond.is_finite() && f.fFramesPerSecond >= 8000.0 && f.fFramesPerSecond <= 384000.0 {
+            rate.store(f.fFramesPerSecond as u32, Ordering::Relaxed);
+        }
+    }
+}
+
+fn module_path() -> String {
+    let mut buf = [0u16; 520];
+    unsafe {
+        let len = GetModuleFileNameW(
+            Some(HMODULE(MODULE.load(Ordering::Relaxed) as *mut c_void)),
+            &mut buf,
+        ) as usize;
+        String::from_utf16_lossy(&buf[..len])
     }
 }
 
@@ -174,16 +300,26 @@ fn check_format(requested: Ref<'_, IAudioMediaType>) -> Result<IAudioMediaType> 
 impl IAudioProcessingObjectRT_Impl for EvenlyApo_Impl {
     fn APOProcess(
         &self,
-        _numin: u32,
+        numin: u32,
         inputs: *const *const APO_CONNECTION_PROPERTY,
-        _numout: u32,
+        numout: u32,
         outputs: *mut *mut APO_CONNECTION_PROPERTY,
     ) {
+        if inputs.is_null() || outputs.is_null() || numin == 0 || numout == 0 { return; }
         unsafe {
-            let inp = &**inputs;
-            let out = &mut **outputs;
+            let inp_ptr = *inputs;
+            let out_ptr = *outputs;
+            if inp_ptr.is_null() || out_ptr.is_null() { return; }
+            let inp = &*inp_ptr;
+            let out = &mut *out_ptr;
             let ch = self.channels.load(Ordering::Relaxed).max(1) as usize;
-            let n = inp.u32ValidFrameCount as usize * ch;
+            let frames = inp.u32ValidFrameCount as usize;
+            let Some(n) = frames.checked_mul(ch) else { return; };
+            if n == 0 {
+                out.u32ValidFrameCount = 0;
+                out.u32BufferFlags = inp.u32BufferFlags;
+                return;
+            }
             let silent = inp.u32BufferFlags == BUFFER_SILENT;
             let mut flags = inp.u32BufferFlags;
             if out.pBuffer != 0 && (silent || inp.pBuffer != 0) {
@@ -202,12 +338,6 @@ impl IAudioProcessingObjectRT_Impl for EvenlyApo_Impl {
                     }
                     if ip > f32::from_bits(self.in_peak_bits.load(Ordering::Relaxed)) {
                         self.in_peak_bits.store(ip.to_bits(), Ordering::Relaxed);
-                    }
-                }
-                if self.calls.load(Ordering::Relaxed) % 25 == 0 {
-                    let on = !ctl_off_exists();
-                    if self.enabled.swap(on, Ordering::Relaxed) != on {
-                        log(if on { "processing ON (ctl\\off removed)" } else { "processing OFF (ctl\\off present)" });
                     }
                 }
                 if let Ok(mut g) = self.norm.try_lock() {
@@ -232,7 +362,7 @@ impl IAudioProcessingObjectRT_Impl for EvenlyApo_Impl {
             if c == 1 || c % 500 == 0 {
                 let pk = f32::from_bits(self.peak_bits.swap(0, Ordering::Relaxed));
                 let ip = f32::from_bits(self.in_peak_bits.swap(0, Ordering::Relaxed));
-                log(&format!("APOProcess #{c} frames={} silent={silent} in_peak={ip:.4} out_peak={pk:.4}", inp.u32ValidFrameCount));
+                self.rt_log.push(LogEvent { calls: c, frames: inp.u32ValidFrameCount, silent, in_peak: ip, out_peak: pk });
             }
         }
     }
@@ -254,14 +384,24 @@ impl IAudioProcessingObjectConfiguration_Impl for EvenlyApo_Impl {
         _numout: u32,
         _outputs: *const *const APO_CONNECTION_DESCRIPTOR,
     ) -> Result<()> {
+        ensure_watcher(&self.watcher_started, &self.enabled, &self.rt_log);
         if numin == 0 || inputs.is_null() {
             return Err(Error::from(E_INVALIDARG));
         }
         unsafe {
+            if (*inputs).is_null() {
+                return Err(Error::from(E_INVALIDARG));
+            }
             let d = &**inputs;
             if let Some(fmt) = d.pFormat.as_ref() {
                 let mut f = UNCOMPRESSEDAUDIOFORMAT::default();
                 fmt.GetUncompressedAudioFormat(&mut f)?;
+                if f.guidFormatType != FLOAT_SUBTYPE {
+                    return Err(Error::from(APOERR_FORMAT_NOT_SUPPORTED));
+                }
+                if !f.fFramesPerSecond.is_finite() || f.fFramesPerSecond < 8000.0 || f.fFramesPerSecond > 384000.0 {
+                    return Err(Error::from(E_INVALIDARG));
+                }
                 self.channels.store(f.dwSamplesPerFrame, Ordering::Relaxed);
                 self.rate.store(f.fFramesPerSecond as u32, Ordering::Relaxed);
                 if let Ok(mut g) = self.norm.lock() {
@@ -567,9 +707,6 @@ impl IClassFactory_Impl for Factory_Impl {
 pub unsafe extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         MODULE.store(hinst.0 as u64, Ordering::Relaxed);
-        let mut buf = [0u16; 520];
-        let len = GetModuleFileNameW(None, &mut buf) as usize;
-        log(&format!("DllMain attach in {}", String::from_utf16_lossy(&buf[..len])));
     }
     BOOL(1)
 }
@@ -579,7 +716,7 @@ pub unsafe extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *cons
     if rclsid.is_null() || riid.is_null() || ppv.is_null() {
         return E_POINTER;
     }
-    log(&format!("DllGetClassObject clsid={:?} riid={:?}", *rclsid, *riid));
+    log(&format!("DllGetClassObject clsid={:?} riid={:?} dll={}", *rclsid, *riid, module_path()));
     if *rclsid != CLSID_EVENLY_APO {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
@@ -629,9 +766,7 @@ fn delete_tree(path: &str) {
 
 fn register() -> Result<()> {
     let clsid = guid_str(&CLSID_EVENLY_APO);
-    let mut buf = [0u16; 520];
-    let len = unsafe { GetModuleFileNameW(Some(windows::Win32::Foundation::HMODULE(MODULE.load(Ordering::Relaxed) as *mut c_void)), &mut buf) } as usize;
-    let dll = String::from_utf16_lossy(&buf[..len]);
+    let dll = module_path();
 
     let k = create(&format!(r"SOFTWARE\Classes\CLSID\{clsid}"))?;
     set_str(k, "", FRIENDLY)?;
